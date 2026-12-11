@@ -25,6 +25,20 @@ CURSOR_COLOR = (255, 210, 90)
 MODE_LIST, MODE_EDIT, MODE_NEWNAME = 0, 1, 2
 
 
+def safe_memory_name(name: str) -> str | None:
+    """Возвращает безопасное имя файла внутри MEMORY_DIR или None, если имя недопустимо."""
+    name = name.strip()
+    if not name or "/" in name or "\\" in name or "\x00" in name:
+        return None
+    if name in (".", "..") or name.startswith("."):
+        return None
+    try:
+        Path(name).relative_to(".")  # отбраковывает абсолютные пути и «..»-конструкции
+    except ValueError:
+        return None
+    return name
+
+
 def read_text(path: Path) -> str:
     try:
         return path.read_text(encoding="utf-8")
@@ -215,10 +229,11 @@ class App:
         if not path:
             return
         src = Path(path)
-        dst = MEMORY_DIR / src.name
+        name = safe_memory_name(src.name) or "imported.md"
+        dst = MEMORY_DIR / name
         n = 1
         while dst.exists():
-            dst = MEMORY_DIR / f"{src.stem}_{n}{src.suffix.lower()}"
+            dst = MEMORY_DIR / f"{Path(name).stem}_{n}{Path(name).suffix}"
             n += 1
         try:
             dst.write_bytes(src.read_bytes())
@@ -230,8 +245,9 @@ class App:
         self.refresh()
 
     def create_file(self, name: str):
-        name = name.strip()
+        name = safe_memory_name(name)
         if not name:
+            self.status = "Invalid file name"
             return
         if not name.lower().endswith(EXTS):
             name += ".md"
