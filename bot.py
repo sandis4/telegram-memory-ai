@@ -26,6 +26,10 @@ from aiogram.types import (
 from dotenv import load_dotenv
 from openai import AsyncOpenAI, Timeout
 
+# httpx2 — транспорт, который используют наши клиенты (openai>=2 / anthropic>=2);
+# импортируем сразу, чтобы падение было понятным при старте, а не в рантайме
+import httpx2
+
 try:
     from anthropic import AsyncAnthropic, Timeout as AnthropicTimeout
 except ImportError:  # пакет не установлен — режим Claude недоступен
@@ -165,7 +169,6 @@ def _build_anthropic_client():
     except Exception as e:
         # httpx2 падает на некоторых значениях NO_PROXY (например, "[::1]")
         logger.warning("Не удалось создать клиент Anthropic (%s), повтор без env-прокси", e)
-        import httpx2
 
         return AsyncAnthropic(
             **kwargs,
@@ -801,6 +804,18 @@ def anthropic_payload(
             converted.append({"role": role, "content": str(content)})
     while converted and converted[0]["role"] == "assistant":
         converted.pop(0)
+    # Anthropic требует чередования ролей: склеиваем соседние сообщения одной роли,
+    # иначе API вернёт 400 (например, user → list-content → user)
+    merged: list[dict] = []
+    for m in converted:
+        prev = merged[-1] if merged else None
+        if prev is not None and prev["role"] == m["role"]:
+            def as_blocks(c):
+                return c if isinstance(c, list) else [{"type": "text", "text": str(c)}]
+            prev["content"] = as_blocks(prev["content"]) + as_blocks(m["content"])
+        else:
+            merged.append(m)
+    converted = merged
     if not converted:
         converted = [{"role": "user", "content": "Продолжай."}]
 
@@ -1162,6 +1177,10 @@ async def send_streaming(
                 pass
 
     if not full:
+        if stopped:
+            # пользователь остановил генерацию до появления первых символов —
+            # возвращаем пустую строку, чтобы частичный ответ всё равно попал в историю
+            return "", err, True
         return None, err or "нейросеть вернула пустой ответ", stopped
 
     note = "\n\n⚠️ Ответ мог оборваться из-за ошибки соединения." if err else ""
@@ -1213,10 +1232,12 @@ async def generate_and_reply(
             err = "не удалось отправить ответ"
     if answer is None:
         history.pop()
-        if stopped:
-            await reply(message, "Генерация остановлена.")
-        else:
-            await reply(message, f"Не получилось получить ответ ({err}). Попробуй ещё раз.")
+        await reply(message, f"Не получилось получить ответ ({err}). Попробуй ещё раз.")
+        return
+    if answer == "" and stopped:
+        # пользователь остановил генерацию до появления первых символов:
+        # запрос остаётся в истории, но пустой assistant-ответ добавлять не нужно
+        await reply(message, "Генерация остановлена.")
         return
     history.append({"role": "assistant", "content": answer})
     trim_history(history)
